@@ -16,6 +16,7 @@
 
 #define IDT_AUTO_REFRESH 2001
 #define AUTO_REFRESH_MS 4000
+#define HISTORY_CAPACITY 32
 
 typedef struct APP_STATE_TAG {
     HINSTANCE instance;
@@ -34,21 +35,26 @@ typedef struct APP_STATE_TAG {
     PROCESS_RECORD* processes;
     size_t process_count;
     DWORD current_process_id;
-    MEMORYSTATUS memory_status;
+    SYSTEM_METRICS system_metrics;
     SYSTEMTIME last_refresh_time;
     int has_refresh_time;
     int compact_layout;
     RECT header_rect;
     RECT process_card_rect;
+    RECT cpu_card_rect;
     RECT memory_card_rect;
-    RECT refresh_card_rect;
     RECT list_rect;
     RECT footer_rect;
+    DWORD cpu_history[HISTORY_CAPACITY];
+    DWORD memory_history[HISTORY_CAPACITY];
+    int history_count;
+    int history_next;
     WCHAR process_count_text[32];
-    WCHAR memory_text[48];
+    WCHAR cpu_text[48];
+    WCHAR memory_text[64];
     WCHAR refresh_text[32];
-    WCHAR detail_text[256];
-    WCHAR status_text[128];
+    WCHAR detail_text[512];
+    WCHAR status_text[160];
 } APP_STATE;
 
 static const COLORREF APP_COLOR_BACKGROUND = RGB(239, 244, 247);
@@ -56,6 +62,10 @@ static const COLORREF APP_COLOR_PANEL = RGB(255, 255, 255);
 static const COLORREF APP_COLOR_PANEL_SOFT = RGB(246, 250, 252);
 static const COLORREF APP_COLOR_ACCENT = RGB(28, 118, 136);
 static const COLORREF APP_COLOR_ACCENT_LIGHT = RGB(214, 234, 239);
+static const COLORREF APP_COLOR_CPU = RGB(202, 118, 50);
+static const COLORREF APP_COLOR_CPU_LIGHT = RGB(243, 226, 210);
+static const COLORREF APP_COLOR_MEMORY = RGB(49, 138, 104);
+static const COLORREF APP_COLOR_MEMORY_LIGHT = RGB(214, 236, 224);
 static const COLORREF APP_COLOR_BORDER = RGB(196, 210, 217);
 static const COLORREF APP_COLOR_TEXT = RGB(36, 49, 58);
 static const COLORREF APP_COLOR_MUTED = RGB(102, 117, 126);
@@ -112,6 +122,14 @@ static void App_CreateFonts(APP_STATE* app) {
     app->button_font = App_FallbackFont(App_CreateUiFont(app->window, 9, FW_BOLD), DEFAULT_GUI_FONT);
 }
 
+static void App_DestroyFonts(APP_STATE* app) {
+    App_DeleteFont(app->title_font);
+    App_DeleteFont(app->subtitle_font);
+    App_DeleteFont(app->body_font);
+    App_DeleteFont(app->small_font);
+    App_DeleteFont(app->button_font);
+}
+
 static void App_LoadWindowIcons(APP_STATE* app) {
     app->small_icon = (HICON)LoadImage(app->instance, MAKEINTRESOURCE(IDI_APPICON), IMAGE_ICON, 16, 16, 0);
     app->large_icon = (HICON)LoadImage(app->instance, MAKEINTRESOURCE(IDI_APPICON), IMAGE_ICON, 32, 32, 0);
@@ -142,14 +160,6 @@ static void App_DestroyWindowIcons(APP_STATE* app) {
     app->large_icon = NULL;
 }
 
-static void App_DestroyFonts(APP_STATE* app) {
-    App_DeleteFont(app->title_font);
-    App_DeleteFont(app->subtitle_font);
-    App_DeleteFont(app->body_font);
-    App_DeleteFont(app->small_font);
-    App_DeleteFont(app->button_font);
-}
-
 static void App_SetChildFont(HWND control, HFONT font) {
     if (control && font) {
         SendMessage(control, WM_SETFONT, (WPARAM)font, MAKELPARAM(TRUE, 0));
@@ -161,26 +171,76 @@ static void App_SetStatus(APP_STATE* app, LPCTSTR message) {
     InvalidateRect(app->window, &app->footer_rect, FALSE);
 }
 
-static void App_FormatMemoryCardText(const MEMORYSTATUS* memory_status, WCHAR* buffer, int buffer_count) {
-    wsprintf(buffer, TEXT("%lu%% load"), memory_status->dwMemoryLoad);
-    buffer[buffer_count - 1] = 0;
+static void App_PushHistorySample(APP_STATE* app, DWORD cpu_percent, DWORD memory_percent) {
+    app->cpu_history[app->history_next] = cpu_percent;
+    app->memory_history[app->history_next] = memory_percent;
+    app->history_next = (app->history_next + 1) % HISTORY_CAPACITY;
+
+    if (app->history_count < HISTORY_CAPACITY) {
+        app->history_count++;
+    }
+}
+
+static DWORD App_GetHistoryValue(const DWORD* history, int count, int next, int index) {
+    if (count < HISTORY_CAPACITY) {
+        return history[index];
+    }
+    return history[(next + index) % HISTORY_CAPACITY];
+}
+
+static void App_FormatRefreshText(const SYSTEMTIME* time_value, WCHAR* buffer) {
+    wsprintf(
+        buffer,
+        TEXT("%02u:%02u:%02u"),
+        (unsigned int)time_value->wHour,
+        (unsigned int)time_value->wMinute,
+        (unsigned int)time_value->wSecond
+    );
+}
+
+static void App_FormatCompactSize(WCHAR* buffer, DWORD kilobytes) {
+    if (kilobytes >= 1024U * 1024U) {
+        DWORD value_tenths;
+
+        value_tenths = kilobytes / 1024U;
+        value_tenths = (value_tenths * 10U) / 1024U;
+        wsprintf(buffer, TEXT("%lu.%luG"), value_tenths / 10U, value_tenths % 10U);
+    } else if (kilobytes >= 1024U) {
+        DWORD value_tenths;
+
+        value_tenths = (kilobytes * 10U) / 1024U;
+        wsprintf(buffer, TEXT("%lu.%luM"), value_tenths / 10U, value_tenths % 10U);
+    } else {
+        wsprintf(buffer, TEXT("%luK"), kilobytes);
+    }
+}
+
+static void App_FormatCpuTenths(WCHAR* buffer, DWORD cpu_tenths_percent) {
+    wsprintf(buffer, TEXT("%lu.%lu"), cpu_tenths_percent / 10U, cpu_tenths_percent % 10U);
 }
 
 static void App_UpdateSummaryText(APP_STATE* app) {
+    DWORD total_mb;
+    DWORD free_mb;
+
+    total_mb = app->system_metrics.memory_status.dwTotalPhys / (1024UL * 1024UL);
+    free_mb = app->system_metrics.memory_status.dwAvailPhys / (1024UL * 1024UL);
+
+    wsprintf(app->process_count_text, TEXT("%u active"), (unsigned int)app->process_count);
+    wsprintf(app->cpu_text, TEXT("%lu%% total"), app->system_metrics.cpu_percent);
+    wsprintf(
+        app->memory_text,
+        TEXT("%lu%% load (%lu/%lu MB free)"),
+        app->system_metrics.memory_status.dwMemoryLoad,
+        free_mb,
+        total_mb
+    );
+
     if (app->has_refresh_time) {
-        wsprintf(
-            app->refresh_text,
-            TEXT("%02u:%02u:%02u"),
-            (unsigned int)app->last_refresh_time.wHour,
-            (unsigned int)app->last_refresh_time.wMinute,
-            (unsigned int)app->last_refresh_time.wSecond
-        );
+        App_FormatRefreshText(&app->last_refresh_time, app->refresh_text);
     } else {
         lstrcpy(app->refresh_text, TEXT("Waiting"));
     }
-
-    wsprintf(app->process_count_text, TEXT("%u active"), (unsigned int)app->process_count);
-    App_FormatMemoryCardText(&app->memory_status, app->memory_text, sizeof(app->memory_text) / sizeof(app->memory_text[0]));
 }
 
 static PROCESS_RECORD* App_GetSelectedProcess(APP_STATE* app) {
@@ -209,25 +269,64 @@ static PROCESS_RECORD* App_GetSelectedProcess(APP_STATE* app) {
 
 static void App_UpdateSelectionDetails(APP_STATE* app) {
     PROCESS_RECORD* selected;
+    WCHAR cpu_buffer[24];
+    WCHAR working_set_buffer[24];
+    WCHAR private_buffer[24];
+    WCHAR image_buffer[24];
+    const WCHAR* path_text;
 
     selected = App_GetSelectedProcess(app);
     if (!selected) {
-        lstrcpy(app->detail_text, TEXT("Select a process to review its details. The current app cannot terminate itself."));
+        lstrcpy(
+            app->detail_text,
+            TEXT("No process selected.\nChoose a task to inspect its executable path, CPU sample, image size, thread count, and optional memory counters.")
+        );
         EnableWindow(app->end_task_button, FALSE);
         InvalidateRect(app->window, &app->footer_rect, FALSE);
         return;
     }
 
-    wsprintf(
-        app->detail_text,
-        TEXT("%s  |  PID %lu  |  Threads %lu  |  Parent %lu  |  Priority %ld  |  Base 0x%08lX"),
-        selected->exe_name,
-        selected->process_id,
-        selected->thread_count,
-        selected->parent_process_id,
-        selected->base_priority,
-        selected->memory_base
-    );
+    App_FormatCpuTenths(cpu_buffer, selected->cpu_tenths_percent);
+    App_FormatCompactSize(image_buffer, selected->module_size / 1024U);
+    path_text = selected->exe_path[0] ? selected->exe_path : selected->exe_name;
+
+    if (selected->has_memory_counters) {
+        App_FormatCompactSize(working_set_buffer, selected->working_set_kb);
+        App_FormatCompactSize(private_buffer, selected->private_kb);
+        wsprintf(
+            app->detail_text,
+            TEXT("%s  |  PID %lu  Parent %lu  Threads %lu  Priority %ld\n")
+            TEXT("Path: %s\n")
+            TEXT("CPU %s%%  Working Set %s  Private %s  Image %s  Base 0x%08lX"),
+            selected->exe_name,
+            selected->process_id,
+            selected->parent_process_id,
+            selected->thread_count,
+            selected->base_priority,
+            path_text,
+            cpu_buffer,
+            working_set_buffer,
+            private_buffer,
+            image_buffer,
+            selected->memory_base
+        );
+    } else {
+        wsprintf(
+            app->detail_text,
+            TEXT("%s  |  PID %lu  Parent %lu  Threads %lu  Priority %ld\n")
+            TEXT("Path: %s\n")
+            TEXT("CPU %s%%  Working Set n/a  Private n/a  Image %s  Base 0x%08lX"),
+            selected->exe_name,
+            selected->process_id,
+            selected->parent_process_id,
+            selected->thread_count,
+            selected->base_priority,
+            path_text,
+            cpu_buffer,
+            image_buffer,
+            selected->memory_base
+        );
+    }
 
     EnableWindow(app->end_task_button, selected->process_id != app->current_process_id);
     InvalidateRect(app->window, &app->footer_rect, FALSE);
@@ -247,10 +346,11 @@ static void App_AddColumn(HWND list, int index, int width, LPCTSTR title) {
 
 static void App_CreateColumns(HWND list) {
     App_AddColumn(list, 0, 180, TEXT("Task"));
-    App_AddColumn(list, 1, 60, TEXT("PID"));
-    App_AddColumn(list, 2, 66, TEXT("Threads"));
-    App_AddColumn(list, 3, 66, TEXT("Parent"));
-    App_AddColumn(list, 4, 58, TEXT("Prio"));
+    App_AddColumn(list, 1, 50, TEXT("PID"));
+    App_AddColumn(list, 2, 48, TEXT("CPU"));
+    App_AddColumn(list, 3, 56, TEXT("WS"));
+    App_AddColumn(list, 4, 56, TEXT("Priv"));
+    App_AddColumn(list, 5, 52, TEXT("Image"));
 }
 
 static void App_ResizeColumns(APP_STATE* app, int width) {
@@ -261,17 +361,18 @@ static void App_ResizeColumns(APP_STATE* app, int width) {
         return;
     }
 
-    side_width = 60 + 66 + 66 + 58 + 16;
+    side_width = 50 + 48 + 56 + 56 + 52 + 18;
     task_width = width - side_width;
     if (task_width < 120) {
         task_width = 120;
     }
 
     ListView_SetColumnWidth(app->list, 0, task_width);
-    ListView_SetColumnWidth(app->list, 1, 60);
-    ListView_SetColumnWidth(app->list, 2, 66);
-    ListView_SetColumnWidth(app->list, 3, 66);
-    ListView_SetColumnWidth(app->list, 4, 58);
+    ListView_SetColumnWidth(app->list, 1, 50);
+    ListView_SetColumnWidth(app->list, 2, 48);
+    ListView_SetColumnWidth(app->list, 3, 56);
+    ListView_SetColumnWidth(app->list, 4, 56);
+    ListView_SetColumnWidth(app->list, 5, 52);
 }
 
 static void App_SelectProcessById(APP_STATE* app, DWORD process_id) {
@@ -301,7 +402,7 @@ static void App_SelectProcessById(APP_STATE* app, DWORD process_id) {
 
 static void App_PopulateList(APP_STATE* app) {
     LVITEM item;
-    WCHAR number_buffer[32];
+    WCHAR buffer[32];
     size_t index;
 
     ListView_DeleteAllItems(app->list);
@@ -314,46 +415,63 @@ static void App_PopulateList(APP_STATE* app) {
         item.lParam = (LPARAM)index;
         ListView_InsertItem(app->list, &item);
 
-        wsprintf(number_buffer, TEXT("%lu"), app->processes[index].process_id);
-        ListView_SetItemText(app->list, (int)index, 1, number_buffer);
+        wsprintf(buffer, TEXT("%lu"), app->processes[index].process_id);
+        ListView_SetItemText(app->list, (int)index, 1, buffer);
 
-        wsprintf(number_buffer, TEXT("%lu"), app->processes[index].thread_count);
-        ListView_SetItemText(app->list, (int)index, 2, number_buffer);
+        App_FormatCpuTenths(buffer, app->processes[index].cpu_tenths_percent);
+        ListView_SetItemText(app->list, (int)index, 2, buffer);
 
-        wsprintf(number_buffer, TEXT("%lu"), app->processes[index].parent_process_id);
-        ListView_SetItemText(app->list, (int)index, 3, number_buffer);
+        if (app->processes[index].has_memory_counters) {
+            App_FormatCompactSize(buffer, app->processes[index].working_set_kb);
+        } else {
+            lstrcpy(buffer, TEXT("n/a"));
+        }
+        ListView_SetItemText(app->list, (int)index, 3, buffer);
 
-        wsprintf(number_buffer, TEXT("%ld"), app->processes[index].base_priority);
-        ListView_SetItemText(app->list, (int)index, 4, number_buffer);
+        if (app->processes[index].has_memory_counters) {
+            App_FormatCompactSize(buffer, app->processes[index].private_kb);
+        } else {
+            lstrcpy(buffer, TEXT("n/a"));
+        }
+        ListView_SetItemText(app->list, (int)index, 4, buffer);
+
+        if (app->processes[index].module_size != 0) {
+            App_FormatCompactSize(buffer, app->processes[index].module_size / 1024U);
+        } else {
+            lstrcpy(buffer, TEXT("-"));
+        }
+        ListView_SetItemText(app->list, (int)index, 5, buffer);
     }
 }
 
 static void App_Refresh(APP_STATE* app, int preserve_selection) {
     PROCESS_RECORD* processes;
     size_t process_count;
-    MEMORYSTATUS memory_status;
+    SYSTEM_METRICS metrics;
     DWORD selected_process_id;
 
     selected_process_id = 0;
     if (preserve_selection) {
         PROCESS_RECORD* selected;
+
         selected = App_GetSelectedProcess(app);
         if (selected) {
             selected_process_id = selected->process_id;
         }
     }
 
-    if (!ProcessList_Refresh(&processes, &process_count, &memory_status)) {
-        App_SetStatus(app, TEXT("Refresh failed. Toolhelp snapshot could not be read."));
+    if (!ProcessList_Refresh(&processes, &process_count, &metrics)) {
+        App_SetStatus(app, TEXT("Refresh failed. Toolhelp snapshot or timing query could not be read."));
         return;
     }
 
     ProcessList_Free(app->processes);
     app->processes = processes;
     app->process_count = process_count;
-    app->memory_status = memory_status;
+    app->system_metrics = metrics;
     GetLocalTime(&app->last_refresh_time);
     app->has_refresh_time = 1;
+    App_PushHistorySample(app, metrics.cpu_percent, metrics.memory_status.dwMemoryLoad);
     App_UpdateSummaryText(app);
 
     App_PopulateList(app);
@@ -361,7 +479,7 @@ static void App_Refresh(APP_STATE* app, int preserve_selection) {
         App_SelectProcessById(app, selected_process_id);
     }
 
-    App_SetStatus(app, TEXT("Auto-refreshing every 4 seconds. Select a task for more detail."));
+    App_SetStatus(app, TEXT("Sampled system CPU, memory history, and per-process CPU/memory statistics."));
     App_UpdateSelectionDetails(app);
     InvalidateRect(app->window, NULL, FALSE);
 }
@@ -391,8 +509,8 @@ static void App_Layout(APP_STATE* app) {
     margin = 12;
     gap = 8;
     header_height = 54;
-    card_height = 60;
-    footer_height = 58;
+    card_height = 76;
+    footer_height = 90;
     usable_width = width - (margin * 2);
     card_width = (usable_width - (gap * 2)) / 3;
     content_top = margin + header_height + gap + card_height + 12;
@@ -408,22 +526,22 @@ static void App_Layout(APP_STATE* app) {
     app->process_card_rect.right = app->process_card_rect.left + card_width;
     app->process_card_rect.bottom = app->process_card_rect.top + card_height;
 
-    app->memory_card_rect.left = app->process_card_rect.right + gap;
-    app->memory_card_rect.top = app->process_card_rect.top;
-    app->memory_card_rect.right = app->memory_card_rect.left + card_width;
-    app->memory_card_rect.bottom = app->process_card_rect.bottom;
+    app->cpu_card_rect.left = app->process_card_rect.right + gap;
+    app->cpu_card_rect.top = app->process_card_rect.top;
+    app->cpu_card_rect.right = app->cpu_card_rect.left + card_width;
+    app->cpu_card_rect.bottom = app->process_card_rect.bottom;
 
-    app->refresh_card_rect.left = app->memory_card_rect.right + gap;
-    app->refresh_card_rect.top = app->process_card_rect.top;
-    app->refresh_card_rect.right = width - margin;
-    app->refresh_card_rect.bottom = app->process_card_rect.bottom;
+    app->memory_card_rect.left = app->cpu_card_rect.right + gap;
+    app->memory_card_rect.top = app->process_card_rect.top;
+    app->memory_card_rect.right = width - margin;
+    app->memory_card_rect.bottom = app->process_card_rect.bottom;
 
     app->footer_rect.left = margin;
     app->footer_rect.top = footer_top;
     app->footer_rect.right = width - margin;
     app->footer_rect.bottom = height - margin;
 
-    app->compact_layout = (width < 520 || height < 320);
+    app->compact_layout = (width < 520 || height < 340);
     button_width = app->compact_layout ? (usable_width - (gap * 2)) / 3 : 96;
     button_height = app->compact_layout ? 34 : 38;
     button_gap = gap;
@@ -570,9 +688,74 @@ static void App_DrawRoundedPanel(HDC hdc, const RECT* rect, COLORREF fill, COLOR
     DeleteObject(brush);
 }
 
-static void App_DrawCard(HDC hdc, APP_STATE* app, const RECT* rect, LPCTSTR title, LPCTSTR value, COLORREF accent) {
+static void App_DrawHistoryGraph(HDC hdc, const RECT* rect, const DWORD* history, int count, int next, DWORD max_value, COLORREF line_color, COLORREF fill_color) {
+    HBRUSH fill_brush;
+    HPEN pen;
+    HGDIOBJ old_pen;
+    int index;
+    int last_x;
+    int last_y;
+
+    fill_brush = CreateSolidBrush(fill_color);
+    FillRect(hdc, rect, fill_brush);
+    DeleteObject(fill_brush);
+
+    pen = CreatePen(PS_SOLID, 1, line_color);
+    old_pen = SelectObject(hdc, pen);
+
+    MoveToEx(hdc, rect->left, rect->bottom - 1, NULL);
+    LineTo(hdc, rect->right, rect->bottom - 1);
+
+    if (count >= 2) {
+        for (index = 0; index < count; ++index) {
+            DWORD value;
+            int x;
+            int y;
+
+            value = App_GetHistoryValue(history, count, next, index);
+            if (value > max_value) {
+                value = max_value;
+            }
+
+            if (count == 1) {
+                x = rect->left;
+            } else {
+                x = rect->left + (index * (rect->right - rect->left - 1)) / (count - 1);
+            }
+            y = rect->bottom - 1 - (int)((value * (DWORD)(rect->bottom - rect->top - 2)) / max_value);
+
+            if (index == 0) {
+                MoveToEx(hdc, x, y, NULL);
+            } else {
+                MoveToEx(hdc, last_x, last_y, NULL);
+                LineTo(hdc, x, y);
+            }
+
+            last_x = x;
+            last_y = y;
+        }
+    }
+
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen);
+}
+
+static void App_DrawMetricCard(
+    HDC hdc,
+    APP_STATE* app,
+    const RECT* rect,
+    LPCTSTR title,
+    LPCTSTR value,
+    LPCTSTR footer,
+    COLORREF accent,
+    const DWORD* history,
+    int count,
+    int next,
+    COLORREF graph_fill
+) {
     RECT stripe;
     RECT text_rect;
+    RECT graph_rect;
     HBRUSH stripe_brush;
     HFONT old_font;
     int old_mode;
@@ -595,7 +778,6 @@ static void App_DrawCard(HDC hdc, APP_STATE* app, const RECT* rect, LPCTSTR titl
     text_rect.right -= 10;
     text_rect.top += 8;
     text_rect.bottom = text_rect.top + 14;
-
     old_font = SelectObject(hdc, app->small_font);
     old_color = SetTextColor(hdc, APP_COLOR_MUTED);
     DrawText(hdc, title, -1, &text_rect, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
@@ -604,10 +786,28 @@ static void App_DrawCard(HDC hdc, APP_STATE* app, const RECT* rect, LPCTSTR titl
     text_rect.left += 10;
     text_rect.right -= 10;
     text_rect.top += 22;
-    text_rect.bottom -= 8;
+    text_rect.bottom = text_rect.top + 18;
     SelectObject(hdc, app->title_font);
     SetTextColor(hdc, APP_COLOR_TEXT);
     DrawText(hdc, value, -1, &text_rect, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+    if (history && count > 0) {
+        graph_rect = *rect;
+        graph_rect.left += 10;
+        graph_rect.right -= 10;
+        graph_rect.top = rect->bottom - 24;
+        graph_rect.bottom = rect->bottom - 8;
+        App_DrawHistoryGraph(hdc, &graph_rect, history, count, next, 100U, accent, graph_fill);
+    } else {
+        text_rect = *rect;
+        text_rect.left += 10;
+        text_rect.right -= 10;
+        text_rect.top = rect->bottom - 22;
+        text_rect.bottom = rect->bottom - 8;
+        SelectObject(hdc, app->small_font);
+        SetTextColor(hdc, APP_COLOR_MUTED);
+        DrawText(hdc, footer, -1, &text_rect, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
 
     SetTextColor(hdc, old_color);
     SelectObject(hdc, old_font);
@@ -673,15 +873,15 @@ static void App_DrawFooter(HDC hdc, APP_STATE* app) {
     detail_rect.left += 10;
     detail_rect.right -= 10;
     detail_rect.top += 22;
-    detail_rect.bottom = detail_rect.top + 16;
+    detail_rect.bottom = detail_rect.top + 40;
     SelectObject(hdc, app->body_font);
     SetTextColor(hdc, APP_COLOR_TEXT);
-    DrawText(hdc, app->detail_text, -1, &detail_rect, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    DrawText(hdc, app->detail_text, -1, &detail_rect, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 
     status_rect = app->footer_rect;
     status_rect.left += 10;
     status_rect.right -= 10;
-    status_rect.top = detail_rect.bottom + 4;
+    status_rect.top = app->footer_rect.bottom - 20;
     status_rect.bottom -= 8;
     SelectObject(hdc, app->small_font);
     SetTextColor(hdc, APP_COLOR_MUTED);
@@ -702,9 +902,9 @@ static void App_Paint(APP_STATE* app, HDC hdc) {
     DeleteObject(background_brush);
 
     App_DrawHeader(hdc, app);
-    App_DrawCard(hdc, app, &app->process_card_rect, TEXT("Processes"), app->process_count_text, APP_COLOR_ACCENT);
-    App_DrawCard(hdc, app, &app->memory_card_rect, TEXT("Memory"), app->memory_text, RGB(49, 138, 104));
-    App_DrawCard(hdc, app, &app->refresh_card_rect, TEXT("Updated"), app->refresh_text, RGB(102, 117, 126));
+    App_DrawMetricCard(hdc, app, &app->process_card_rect, TEXT("Processes"), app->process_count_text, app->refresh_text, APP_COLOR_ACCENT, NULL, 0, 0, APP_COLOR_ACCENT_LIGHT);
+    App_DrawMetricCard(hdc, app, &app->cpu_card_rect, TEXT("System CPU"), app->cpu_text, TEXT(""), APP_COLOR_CPU, app->cpu_history, app->history_count, app->history_next, APP_COLOR_CPU_LIGHT);
+    App_DrawMetricCard(hdc, app, &app->memory_card_rect, TEXT("System Memory"), app->memory_text, TEXT(""), APP_COLOR_MEMORY, app->memory_history, app->history_count, app->history_next, APP_COLOR_MEMORY_LIGHT);
     App_DrawFooter(hdc, app);
 }
 
@@ -838,10 +1038,11 @@ static LRESULT CALLBACK App_WindowProc(HWND window, UINT message, WPARAM w_param
             app = (APP_STATE*)((CREATESTRUCT*)l_param)->lpCreateParams;
             app->window = window;
             app->current_process_id = GetCurrentProcessId();
-            lstrcpy(app->refresh_text, TEXT("Waiting"));
             lstrcpy(app->process_count_text, TEXT("0 active"));
+            lstrcpy(app->cpu_text, TEXT("Sampling"));
             lstrcpy(app->memory_text, TEXT("0% load"));
-            lstrcpy(app->detail_text, TEXT("Select a process to review its details. The current app cannot terminate itself."));
+            lstrcpy(app->refresh_text, TEXT("Waiting"));
+            lstrcpy(app->detail_text, TEXT("Select a process to inspect sampled CPU, memory, and module details."));
             lstrcpy(app->status_text, TEXT("Starting process monitor..."));
 
             SetWindowLongPtr(window, GWLP_USERDATA, (LONG_PTR)app);
@@ -1005,7 +1206,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance, LPWSTR comma
     window = CreateWindow(
         APP_CLASS_NAME,
         APP_TITLE,
-        WS_VISIBLE | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        WS_VISIBLE | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         620,
