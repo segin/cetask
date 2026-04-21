@@ -922,6 +922,13 @@ static LRESULT CALLBACK App_WindowProc(HWND window, UINT message, WPARAM w_param
             }
             return 0;
 
+        case WM_SYSKEYDOWN:
+            if (w_param == VK_F4) {
+                DestroyWindow(window);
+                return 0;
+            }
+            break;
+
         case WM_NOTIFY:
             if (!app) {
                 return 0;
@@ -1001,8 +1008,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous_instance, LPWSTR comma
         WS_VISIBLE | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        640,
-        400,
+        620,
+        350,
         NULL,
         NULL,
         instance,
